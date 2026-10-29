@@ -1,0 +1,10 @@
+
+<Line
+  type="monotone"
+  dataKey="score"
+  name="Risk score"
+  stroke="#2864e8"
+  strokeWidth={3}
+  dot={{ r: 4, fill: "#2864e8" }}
+  activeDot={{ r: 6 }}
+/>
