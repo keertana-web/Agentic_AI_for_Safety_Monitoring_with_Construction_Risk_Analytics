@@ -19,7 +19,7 @@ export default function RecentInspections({ inspections = [], onRefresh }) {
     setDeletingId(inspection.id);
 
     try {
-      const response = await fetch(
+      const response = await apiFetch(
         `${API_URL}/api/inspections/${inspection.id}`,
         { method: "DELETE" }
       );

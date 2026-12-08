@@ -5,6 +5,7 @@ import {
   ShieldAlert,
   ChartNoAxesCombined,
   ClipboardCheck,
+  ShieldCheck,
   Bot,
   FileText,
   Settings,
@@ -21,6 +22,7 @@ const navigation = [
     icon: ChartNoAxesCombined,
   },
   { label: "Compliance", path: "/compliance", icon: ClipboardCheck },
+  { label: "Insurance", path: "/insurance", icon: ShieldCheck },
   { label: "AI Agents", path: "/agents", icon: Bot },
   { label: "Reports", path: "/reports", icon: FileText },
 ];
@@ -32,6 +34,7 @@ export default function Sidebar() {
         <div className="sidebar-brand-icon">
           <HardHat size={24} />
         </div>
+
         <div>
           <h2>BuildSure AI</h2>
           <p>Construction Intelligence</p>

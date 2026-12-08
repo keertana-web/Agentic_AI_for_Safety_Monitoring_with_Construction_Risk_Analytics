@@ -7,9 +7,10 @@ import {
   LoaderCircle,
   X,
   Scan,
+  MapPin,
 } from "lucide-react";
+import { apiFetch } from "../services/api";
 
-const API_URL = "http://127.0.0.1:8000/api/detection/ppe";
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
@@ -19,10 +20,17 @@ export default function HazardDetection() {
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+
+  const [zones, setZones] = useState([]);
+  const [selectedZoneId, setSelectedZoneId] = useState("");
+  const [zonesLoading, setZonesLoading] = useState(true);
+  const [zoneError, setZoneError] = useState("");
+
   const [imageDimensions, setImageDimensions] = useState({
     width: 0,
     height: 0,
   });
+
   const [displayDimensions, setDisplayDimensions] = useState({
     width: 0,
     height: 0,
@@ -31,8 +39,52 @@ export default function HazardDetection() {
   });
 
   useEffect(() => {
+    let cancelled = false;
+
+    async function loadZones() {
+      try {
+        setZonesLoading(true);
+        setZoneError("");
+
+        const response = await apiFetch("/api/detection/zones");
+
+        if (!response.ok) {
+          throw new Error("Could not load construction zones.");
+        }
+
+        const data = await response.json();
+
+        if (!cancelled) {
+          const availableZones = data.zones || [];
+          setZones(availableZones);
+
+          if (availableZones.length > 0) {
+            setSelectedZoneId(String(availableZones[0].id));
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setZoneError(err.message || "Unable to connect to the backend.");
+        }
+      } finally {
+        if (!cancelled) {
+          setZonesLoading(false);
+        }
+      }
+    }
+
+    loadZones();
+
     return () => {
-      if (preview) URL.revokeObjectURL(preview);
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (preview) {
+        URL.revokeObjectURL(preview);
+      }
     };
   }, [preview]);
 
@@ -56,7 +108,9 @@ export default function HazardDetection() {
     setPreview(URL.createObjectURL(selected));
     setResult(null);
     setError("");
+
     setImageDimensions({ width: 0, height: 0 });
+
     setDisplayDimensions({
       width: 0,
       height: 0,
@@ -70,7 +124,9 @@ export default function HazardDetection() {
     setPreview("");
     setResult(null);
     setError("");
+
     setImageDimensions({ width: 0, height: 0 });
+
     setDisplayDimensions({
       width: 0,
       height: 0,
@@ -86,12 +142,13 @@ export default function HazardDetection() {
 
     setImageDimensions({ width, height });
 
-    // Calculate the actual displayed image area when object-fit is contain.
     const container = image.parentElement;
+
     if (!container || !width || !height) return;
 
     const containerWidth = container.clientWidth;
     const containerHeight = image.clientHeight;
+
     const scale = Math.min(containerWidth / width, containerHeight / height);
 
     const displayedWidth = width * scale;
@@ -106,6 +163,11 @@ export default function HazardDetection() {
   }
 
   async function detectPPE() {
+    if (!selectedZoneId) {
+      setError("Please select a construction zone.");
+      return;
+    }
+
     if (!file) {
       setError("Please select a construction-site image first.");
       return;
@@ -117,9 +179,11 @@ export default function HazardDetection() {
 
     try {
       const formData = new FormData();
-      formData.append("file", file);
 
-      const response = await fetch(API_URL, {
+      formData.append("file", file);
+      formData.append("zone_id", selectedZoneId);
+
+      const response = await apiFetch("/api/detection/ppe", {
         method: "POST",
         body: formData,
       });
@@ -129,9 +193,12 @@ export default function HazardDetection() {
 
         try {
           const details = await response.json();
-          if (details.detail) message = details.detail;
+
+          if (details.detail) {
+            message = details.detail;
+          }
         } catch {
-          // Use the default error message if the response isn't JSON.
+          // Keep the default error message.
         }
 
         throw new Error(message);
@@ -155,12 +222,14 @@ export default function HazardDetection() {
         <p className="text-sm font-semibold uppercase tracking-wider text-orange-600">
           AI SAFETY ANALYSIS
         </p>
+
         <h1 className="mt-2 text-3xl font-bold text-slate-900">
           PPE Hazard Detection
         </h1>
+
         <p className="mt-2 text-slate-500">
-          Upload a construction-site image to check for detectable safety
-          equipment and potential PPE violations.
+          Select a construction zone and upload an image to check for detectable
+          safety equipment and potential PPE violations.
         </p>
       </section>
 
@@ -170,6 +239,7 @@ export default function HazardDetection() {
             <div className="rounded-xl bg-orange-100 p-3 text-orange-600">
               <Upload size={22} />
             </div>
+
             <div>
               <h2 className="font-semibold text-slate-900">Upload image</h2>
               <p className="text-sm text-slate-500">
@@ -178,14 +248,64 @@ export default function HazardDetection() {
             </div>
           </div>
 
+          <div className="mt-6">
+            <label
+              htmlFor="construction-zone"
+              className="mb-2 flex items-center gap-2 text-sm font-semibold text-slate-700"
+            >
+              <MapPin size={17} className="text-orange-500" />
+              Select Construction Zone
+            </label>
+
+            <select
+              id="construction-zone"
+              value={selectedZoneId}
+              onChange={(event) => {
+                setSelectedZoneId(event.target.value);
+                setResult(null);
+                setError("");
+              }}
+              disabled={zonesLoading || zones.length === 0 || loading}
+              className="w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-sm text-slate-700 outline-none transition focus:border-orange-500 focus:ring-2 focus:ring-orange-100 disabled:bg-slate-100"
+            >
+              {zonesLoading && <option value="">Loading zones...</option>}
+
+              {!zonesLoading && zones.length === 0 && (
+                <option value="">No zones available</option>
+              )}
+
+              {zones.map((zone) => (
+                <option key={zone.id} value={String(zone.id)}>
+                  {zone.name}
+                </option>
+              ))}
+            </select>
+
+            {selectedZoneId && (
+              <p className="mt-2 text-xs text-slate-500">
+                {
+                  zones.find((zone) => String(zone.id) === selectedZoneId)
+                    ?.description
+                }
+              </p>
+            )}
+
+            {zoneError && (
+              <p className="mt-2 text-sm text-red-600">{zoneError}</p>
+            )}
+          </div>
+
           <label className="mt-6 flex min-h-48 cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-6 text-center transition hover:border-orange-400 hover:bg-orange-50">
             <ImageIcon size={34} className="text-slate-400" />
+
             <span className="mt-3 font-medium text-slate-700">
               Choose a construction-site image
             </span>
+
             <span className="mt-1 text-sm text-slate-500">
               Select an image from your computer
             </span>
+
             <input
               type="file"
               accept="image/jpeg,image/png,image/webp"
@@ -200,6 +320,7 @@ export default function HazardDetection() {
                 <span className="text-sm font-medium text-slate-700">
                   Selected image
                 </span>
+
                 <button
                   type="button"
                   onClick={clearImage}
@@ -268,6 +389,7 @@ export default function HazardDetection() {
               <p className="mt-2 truncate text-sm text-slate-500">
                 {file?.name}
               </p>
+
               {result && (
                 <p className="mt-2 flex items-center gap-2 text-sm text-green-700">
                   <Scan size={16} />
@@ -280,7 +402,13 @@ export default function HazardDetection() {
           <button
             type="button"
             onClick={detectPPE}
-            disabled={!file || loading}
+            disabled={
+              !file ||
+              !selectedZoneId ||
+              loading ||
+              zonesLoading ||
+              zones.length === 0
+            }
             className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-orange-500 px-5 py-3 font-semibold text-white transition hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {loading ? (
@@ -301,6 +429,7 @@ export default function HazardDetection() {
           <h2 className="text-lg font-semibold text-slate-900">
             Detection Results
           </h2>
+
           <p className="mt-1 text-sm text-slate-500">
             Results returned by your PPE detection API.
           </p>
@@ -317,13 +446,28 @@ export default function HazardDetection() {
               <ShieldCheck size={38} className="text-slate-300" />
               <p className="mt-3 font-medium text-slate-600">No analysis yet</p>
               <p className="mt-1 text-sm text-slate-400">
-                Select an image and click Detect PPE to begin.
+                Select a zone, choose an image and click Detect PPE.
               </p>
             </div>
           )}
 
           {result && (
             <div className="mt-5 space-y-5">
+              <div className="rounded-xl border border-orange-200 bg-orange-50 p-4">
+                <p className="flex items-center gap-2 text-sm font-medium text-orange-700">
+                  <MapPin size={17} />
+                  Inspection Zone
+                </p>
+
+                <p className="mt-1 text-lg font-bold text-orange-900">
+                  {result.zone_name || "Zone information unavailable"}
+                </p>
+
+                <p className="mt-1 text-xs text-orange-700">
+                  Inspection ID: {result.inspection_id ?? "Not saved"}
+                </p>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div className="rounded-xl bg-blue-50 p-4">
                   <p className="text-sm text-blue-700">Detections returned</p>
@@ -331,12 +475,29 @@ export default function HazardDetection() {
                     {result.count ?? result.detections?.length ?? 0}
                   </p>
                 </div>
+
                 <div className="rounded-xl bg-slate-100 p-4">
                   <p className="text-sm text-slate-600">Model</p>
                   <p className="mt-1 break-words text-sm font-bold text-slate-900">
                     {result.model ?? "PPE detection"}
                   </p>
                 </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-50 p-4">
+                <p className="text-sm text-slate-500">Safety status</p>
+                <p className="mt-1 font-semibold text-slate-900">
+                  {result.safety_status || "Review"}
+                </p>
+                <p className="mt-2 text-sm text-slate-600">
+                  Risk level: {result.risk_level || "Review"}
+                </p>
+
+                {result.safety_summary && (
+                  <p className="mt-2 text-sm text-slate-600">
+                    {result.safety_summary}
+                  </p>
+                )}
               </div>
 
               {result.detections?.length > 0 ? (
@@ -351,6 +512,7 @@ export default function HazardDetection() {
                         <th className="px-2 py-3 font-medium">Bounding box</th>
                       </tr>
                     </thead>
+
                     <tbody>
                       {result.detections.map((detection, index) => (
                         <tr

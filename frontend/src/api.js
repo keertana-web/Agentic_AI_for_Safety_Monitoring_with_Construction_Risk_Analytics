@@ -1,35 +1,49 @@
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+const API_BASE_URL = "http://127.0.0.1:8000";
 
-import DashboardLayout from "./layouts/DashboardLayout";
+async function apiRequest(endpoint, options = {}) {
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    ...options,
+    headers: {
+      ...(options.headers || {}),
+    },
+  });
 
-import Dashboard from "./pages/Dashboard";
-import SiteMonitoring from "./pages/SiteMonitoring";
-import HazardDetection from "./pages/HazardDetection";
-import RiskAnalytics from "./pages/RiskAnalytics";
-import Compliance from "./pages/Compliance";
-import Agents from "./pages/Agents";
-import Reports from "./pages/Reports";
+  if (!response.ok) {
+    let message = `API request failed (${response.status})`;
 
-export default function App() {
-  return (
-    <BrowserRouter>
-      <Routes>
-        <Route element={<DashboardLayout />}>
-          <Route path="/" element={<Dashboard />} />
+    try {
+      const errorData = await response.json();
+      message = errorData.detail || message;
+    } catch {
+      // Keep the default error message.
+    }
 
-          <Route path="/site-monitoring" element={<SiteMonitoring />} />
+    throw new Error(message);
+  }
 
-          <Route path="/hazard-detection" element={<HazardDetection />} />
-
-          <Route path="/risk-analytics" element={<RiskAnalytics />} />
-
-          <Route path="/compliance" element={<Compliance />} />
-
-          <Route path="/agents" element={<Agents />} />
-
-          <Route path="/reports" element={<Reports />} />
-        </Route>
-      </Routes>
-    </BrowserRouter>
-  );
+  return response.json();
 }
+
+export const getInspections = (limit = 10) =>
+  apiRequest(`/api/inspections?limit=${limit}`);
+
+export const getStatistics = () => apiRequest("/api/statistics");
+
+export const getSafetyAlerts = (limit = 50) =>
+  apiRequest(`/api/safety-alerts?limit=${limit}`);
+
+export const updateSafetyAlertStatus = (eventId, status) =>
+  apiRequest(
+    `/api/safety-alerts/${eventId}/status?status=${encodeURIComponent(status)}`,
+    { method: "PATCH" }
+  );
+
+export const detectPPE = (file) => {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  return apiRequest("/api/detection/ppe", {
+    method: "POST",
+    body: formData,
+  });
+};

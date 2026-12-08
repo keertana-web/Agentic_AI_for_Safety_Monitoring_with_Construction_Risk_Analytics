@@ -1,10 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
 .venv/
 .venv311/
 venv/
-__pycache__/
-*.py[cod]
+
+# Environment and database
 .env
 .env.*
 !.env.example
+*.db
+*.sqlite3
+
+# Frontend
 node_modules/
 dist/
+.vite/
+
+# Uploads and generated files
+uploads/
+*.log
+*.cache
+runs/
+wandb/
+
+# Temporary PPE dataset cleanup files
+backend/datasets/construction-ppe_backup/
+backend/datasets/construction-ppe/quarantine_no_boots/
+backend/audit_missing_ppe/
+backend/no_boots_boxes_review/
+backend/no_boots_review.jpg
+backend/no_boots_remaining.jpg
+backend/review_no_boots.py
+backend/quarantine_no_boots.py
+backend/audit_missing_ppe.py
+backend/check_no_boots_boxes.py
+backend/make_contact_sheet.py
+backend/review_no_helmet.txt
+
+# Editor files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,7 +1,13 @@
-import { useMemo, useState } from "react";
-import { AlertTriangle, Search, Eye, ShieldAlert } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Search,
+  Eye,
+  ShieldAlert,
+  RefreshCw,
+} from "lucide-react";
 
-const API_URL = "http://127.0.0.1:8000";
+import { apiFetch } from "../services/api";
 
 const violationLabels = {
   no_helmet: "Worker without helmet",
@@ -19,79 +25,112 @@ function formatDate(value) {
   return date.toLocaleString();
 }
 
-function getDetectionClass(detection) {
-  return String(
-    detection?.class_name ?? detection?.class ?? detection?.name ?? ""
-  )
-    .toLowerCase()
-    .replaceAll(" ", "_");
+function formatConfidence(value) {
+  if (value === null || value === undefined || value === "") {
+    return "Not available";
+  }
+
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "Not available";
+
+  return `${(number <= 1 ? number * 100 : number).toFixed(1)}%`;
 }
 
-export default function HazardTable({ inspections = [], onRefresh }) {
+export default function HazardTable({ onRefresh }) {
+  const [alerts, setAlerts] = useState([]);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [selectedAlert, setSelectedAlert] = useState(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [updatingId, setUpdatingId] = useState(null);
+  const [error, setError] = useState("");
 
-  const alerts = useMemo(() => {
-    return inspections
-      .flatMap((inspection) => {
-        const detections = Array.isArray(inspection.detections)
-          ? inspection.detections
-          : [];
+  // Load safety alerts with JWT authentication
+  async function loadAlerts() {
+    setLoading(true);
+    setError("");
 
-        return detections
-          .map((detection, index) => {
-            const detectionClass = getDetectionClass(detection);
-            const title = violationLabels[detectionClass];
+    try {
+      const response = await apiFetch("/api/safety-alerts?limit=100");
 
-            // Only create alerts for recorded missing-PPE labels.
-            if (!title) return null;
+      if (!response.ok) {
+        throw new Error(`Request failed (${response.status})`);
+      }
 
-            return {
-              id: `${inspection.id}-${detectionClass}-${index}`,
-              inspectionId: inspection.id,
-              title,
-              detectionClass,
-              confidence: detection.confidence,
-              timestamp: inspection.created_at,
-              image: inspection.image_filename,
-            };
-          })
-          .filter(Boolean);
-      })
-      .sort((a, b) => {
-        return new Date(b.timestamp || 0) - new Date(a.timestamp || 0);
-      });
-  }, [inspections]);
+      const data = await response.json();
+
+      // Support both expected response formats
+      const alertList = Array.isArray(data) ? data : data.alerts ?? [];
+
+      setAlerts(alertList);
+    } catch (err) {
+      console.error("Safety alerts error:", err);
+
+      setError(
+        err.message === "Request failed (401)"
+          ? "Your session has expired. Please log in again."
+          : "Unable to load safety alerts. Check the backend and try refreshing."
+      );
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadAlerts();
+  }, []);
+
+  // Update alert status with JWT authentication
+  async function updateStatus(alertId, status) {
+    setUpdatingId(alertId);
+    setError("");
+
+    try {
+      const response = await apiFetch(
+        `/api/safety-alerts/${alertId}/status?status=${encodeURIComponent(
+          status
+        )}`,
+        {
+          method: "PATCH",
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Unable to update alert status.");
+      }
+
+      await loadAlerts();
+      onRefresh?.();
+    } catch (err) {
+      console.error("Alert status update error:", err);
+      setError(err.message || "Unable to update alert status.");
+    } finally {
+      setUpdatingId(null);
+    }
+  }
 
   const filteredAlerts = alerts.filter((alert) => {
-    const matchesSearch =
-      alert.title.toLowerCase().includes(search.toLowerCase()) ||
-      String(alert.inspectionId).toLowerCase().includes(search.toLowerCase());
+    const title =
+      violationLabels[alert.violation_type] || alert.violation_type || "";
 
-    const matchesFilter = filter === "all" || alert.detectionClass === filter;
+    const matchesSearch =
+      title.toLowerCase().includes(search.toLowerCase()) ||
+      String(alert.inspection_id ?? "").includes(search) ||
+      String(alert.id ?? "").includes(search);
+
+    const matchesFilter = filter === "all" || alert.violation_type === filter;
 
     return matchesSearch && matchesFilter;
   });
-
-  async function handleRefresh() {
-    if (!onRefresh) return;
-
-    setRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      setRefreshing(false);
-    }
-  }
 
   return (
     <section className="panel-card">
       <div className="panel-heading">
         <div>
           <h2>Recent Safety Alerts</h2>
-          <p>Potential PPE violations recorded by inspections</p>
+          <p>Potential PPE violations saved in the inspection database</p>
         </div>
 
         <span className="panel-count">{alerts.length} findings</span>
@@ -103,11 +142,12 @@ export default function HazardTable({ inspections = [], onRefresh }) {
             size={16}
             className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
           />
+
           <input
             value={search}
             onChange={(event) => setSearch(event.target.value)}
             placeholder="Search finding or inspection ID..."
-            aria-label="Search safety findings"
+            aria-label="Search safety alerts"
             className="w-full rounded-lg border border-slate-200 py-2 pl-9 pr-3 text-sm outline-none focus:border-blue-500"
           />
         </div>
@@ -115,7 +155,7 @@ export default function HazardTable({ inspections = [], onRefresh }) {
         <select
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
-          aria-label="Filter safety findings"
+          aria-label="Filter safety alerts"
           className="rounded-lg border border-slate-200 px-3 py-2 text-sm"
         >
           <option value="all">All PPE findings</option>
@@ -125,17 +165,22 @@ export default function HazardTable({ inspections = [], onRefresh }) {
           <option value="no_gloves">Missing gloves</option>
         </select>
 
-        {onRefresh && (
-          <button
-            type="button"
-            onClick={handleRefresh}
-            disabled={refreshing}
-            className="rounded-lg border border-slate-200 px-3 py-2 text-sm hover:bg-slate-50 disabled:opacity-50"
-          >
-            {refreshing ? "Refreshing..." : "Refresh"}
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={loadAlerts}
+          disabled={loading}
+          className="rounded-lg border border-slate-200 px-3 py-2 text-sm hover:bg-slate-50 disabled:opacity-50"
+        >
+          <RefreshCw size={14} className="inline mr-1" />
+          {loading ? "Loading..." : "Refresh"}
+        </button>
       </div>
+
+      {error && (
+        <p role="alert" className="mb-3 text-sm text-red-600">
+          {error}
+        </p>
+      )}
 
       <div className="table-scroll">
         <table className="hazard-table">
@@ -144,60 +189,86 @@ export default function HazardTable({ inspections = [], onRefresh }) {
               <th>Finding</th>
               <th>Inspection</th>
               <th>Confidence</th>
+              <th>Risk</th>
               <th>Recorded At</th>
+              <th>Status</th>
               <th>Details</th>
             </tr>
           </thead>
 
           <tbody>
-            {filteredAlerts.map((alert) => (
-              <tr key={alert.id}>
-                <td>
-                  <span className="hazard-name">
-                    <AlertTriangle size={16} />
-                    {alert.title}
-                  </span>
-                </td>
+            {!loading &&
+              filteredAlerts.map((alert) => (
+                <tr key={alert.id}>
+                  <td>
+                    <span className="hazard-name">
+                      <AlertTriangle size={16} />
 
-                <td>#{alert.inspectionId}</td>
+                      {violationLabels[alert.violation_type] ||
+                        alert.violation_type}
+                    </span>
+                  </td>
 
-                <td>
-                  {Number.isFinite(Number(alert.confidence))
-                    ? `${(Number(alert.confidence) <= 1
-                        ? Number(alert.confidence) * 100
-                        : Number(alert.confidence)
-                      ).toFixed(1)}%`
-                    : "Not available"}
-                </td>
+                  <td>#{alert.inspection_id}</td>
 
-                <td>{formatDate(alert.timestamp)}</td>
+                  <td>{formatConfidence(alert.confidence)}</td>
 
-                <td>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedAlert(alert)}
-                    className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800"
-                  >
-                    <Eye size={15} />
-                    View
-                  </button>
-                </td>
-              </tr>
-            ))}
+                  <td>{alert.risk_level || "Review"}</td>
 
-            {filteredAlerts.length === 0 && (
+                  <td>{formatDate(alert.created_at)}</td>
+
+                  <td>
+                    <select
+                      value={alert.status || "Pending"}
+                      disabled={updatingId === alert.id}
+                      onChange={(event) =>
+                        updateStatus(alert.id, event.target.value)
+                      }
+                      aria-label={`Update status for alert ${alert.id}`}
+                      className="rounded-lg border border-slate-200 px-2 py-1 text-sm"
+                    >
+                      <option value="Pending">Pending</option>
+                      <option value="Reviewed">Reviewed</option>
+                      <option value="Resolved">Resolved</option>
+                    </select>
+                  </td>
+
+                  <td>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedAlert(alert)}
+                      className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800"
+                    >
+                      <Eye size={15} />
+                      View
+                    </button>
+                  </td>
+                </tr>
+              ))}
+
+            {!loading && filteredAlerts.length === 0 && (
               <tr>
-                <td colSpan={5} className="py-8 text-center">
+                <td colSpan={7} className="py-8 text-center">
                   <ShieldAlert
                     size={25}
                     className="mx-auto mb-2 text-slate-400"
                   />
+
                   <p className="font-medium text-slate-700">
                     No matching findings
                   </p>
+
                   <p className="text-sm text-slate-500">
-                    Try another filter or check for new inspection results.
+                    Try another filter or run a new inspection.
                   </p>
+                </td>
+              </tr>
+            )}
+
+            {loading && (
+              <tr>
+                <td colSpan={7} className="py-8 text-center">
+                  Loading safety alerts...
                 </td>
               </tr>
             )}
@@ -206,8 +277,9 @@ export default function HazardTable({ inspections = [], onRefresh }) {
       </div>
 
       <p className="demo-note">
-        Findings are derived from recorded model labels. They require human
-        verification and do not establish that a worker is unsafe.
+        Findings are generated from model predictions. Human verification is
+        required; these predictions do not establish confirmed safety
+        violations.
       </p>
 
       {selectedAlert && (
@@ -230,16 +302,18 @@ export default function HazardTable({ inspections = [], onRefresh }) {
                 >
                   Finding details
                 </h3>
+
                 <p className="text-sm text-slate-500">
-                  Inspection #{selectedAlert.inspectionId}
+                  Alert #{selectedAlert.id} · Inspection #
+                  {selectedAlert.inspection_id}
                 </p>
               </div>
 
               <button
                 type="button"
                 onClick={() => setSelectedAlert(null)}
-                className="rounded-lg px-2 py-1 text-slate-500 hover:bg-slate-100"
                 aria-label="Close details"
+                className="rounded-lg px-2 py-1 text-slate-500 hover:bg-slate-100"
               >
                 ✕
               </button>
@@ -247,33 +321,38 @@ export default function HazardTable({ inspections = [], onRefresh }) {
 
             <div className="space-y-3 text-sm">
               <div>
-                <p className="text-slate-500">Recorded finding</p>
-                <p className="font-medium">{selectedAlert.title}</p>
-              </div>
-
-              <div>
-                <p className="text-slate-500">Model confidence</p>
+                <p className="text-slate-500">Finding</p>
                 <p className="font-medium">
-                  {Number.isFinite(Number(selectedAlert.confidence))
-                    ? `${(Number(selectedAlert.confidence) <= 1
-                        ? Number(selectedAlert.confidence) * 100
-                        : Number(selectedAlert.confidence)
-                      ).toFixed(1)}%`
-                    : "Not available"}
+                  {violationLabels[selectedAlert.violation_type] ||
+                    selectedAlert.violation_type}
                 </p>
               </div>
 
               <div>
-                <p className="text-slate-500">Inspection date</p>
+                <p className="text-slate-500">Confidence</p>
                 <p className="font-medium">
-                  {formatDate(selectedAlert.timestamp)}
+                  {formatConfidence(selectedAlert.confidence)}
                 </p>
               </div>
 
               <div>
-                <p className="text-slate-500">Image filename</p>
-                <p className="break-all font-medium">
-                  {selectedAlert.image || "Not available"}
+                <p className="text-slate-500">Risk level</p>
+                <p className="font-medium">
+                  {selectedAlert.risk_level || "Review"}
+                </p>
+              </div>
+
+              <div>
+                <p className="text-slate-500">Status</p>
+                <p className="font-medium">
+                  {selectedAlert.status || "Pending"}
+                </p>
+              </div>
+
+              <div>
+                <p className="text-slate-500">Recorded at</p>
+                <p className="font-medium">
+                  {formatDate(selectedAlert.created_at)}
                 </p>
               </div>
 
