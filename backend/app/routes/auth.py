@@ -1,59 +1,99 @@
 
 import os
 import re
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
-import jwt
-from pwdlib import PasswordHash
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.security import OAuth2PasswordBearer
-from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from dotenv import load_dotenv
 
-from app.database import engine
-from app.services.inspection_store import User
+# --------------------------------------------------
+# 1. LOAD ENVIRONMENT VARIABLES FIRST
+# --------------------------------------------------
 
+ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
-router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+load_dotenv(dotenv_path=ENV_FILE, override=True)
 
-# Password hashing
-password_hash = PasswordHash.recommended()
-
-# JWT configuration
 SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
-if not SECRET_KEY:
+if not SECRET_KEY or not SECRET_KEY.strip():
     raise RuntimeError(
-        "JWT_SECRET_KEY is missing. Add it to backend/.env."
+        f"JWT_SECRET_KEY is missing or empty. Expected .env at: {ENV_FILE}"
     )
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+# --------------------------------------------------
+# 2. IMPORT APPLICATION MODULES
+# --------------------------------------------------
+
+import jwt
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel, EmailStr, Field
+from pwdlib import PasswordHash
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+
+from app.services.inspection_store import (
+    User,
+    Zone,
+    Inspection,
+    SafetyEvent,
+    PolicyChecklist,
+    InsuranceAssessment,
+)
+
+# --------------------------------------------------
+# 3. INITIALIZE AUTHENTICATION
+# --------------------------------------------------
+
+router = APIRouter(
+    prefix="/api/auth",
+    tags=["Authentication"],
+)
+
+password_hash = PasswordHash.recommended()
+
+security = HTTPBearer(auto_error=False)
 
 
 # --------------------------------------------------
-# Request schemas
+# 4. REQUEST SCHEMAS
 # --------------------------------------------------
 
 class RegisterRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=150)
-    email: str = Field(max_length=255)
-    password: str = Field(min_length=8, max_length=128)
+    email: EmailStr
+    password: str = Field(min_length=8)
 
 
 class LoginRequest(BaseModel):
-    email: str
+    email: EmailStr
     password: str
 
 
 # --------------------------------------------------
-# JWT functions
+# 5. PASSWORD FUNCTIONS
+# --------------------------------------------------
+
+def hash_password(password: str) -> str:
+    return password_hash.hash(password)
+
+
+def verify_password(password: str, hashed_password: str) -> bool:
+    return password_hash.verify(password, hashed_password)
+
+
+# --------------------------------------------------
+# 6. JWT TOKEN GENERATION
 # --------------------------------------------------
 
 def create_access_token(user_id: int) -> str:
+
     expires = datetime.now(timezone.utc) + timedelta(
         minutes=ACCESS_TOKEN_EXPIRE_MINUTES
     )
@@ -63,21 +103,29 @@ def create_access_token(user_id: int) -> str:
         "exp": expires,
     }
 
-    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode(
+        payload,
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
 
 
 # --------------------------------------------------
-# Current user authentication
+# 7. CURRENT USER AUTHENTICATION
 # --------------------------------------------------
 
 def get_current_user(
-    token: str = Depends(oauth2_scheme),
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db),
 ):
-    credentials_exception = HTTPException(
-        status_code=401,
-        detail="Invalid or expired authentication token.",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authorization header missing.",
+        )
+
+    token = credentials.credentials
 
     try:
         payload = jwt.decode(
@@ -86,155 +134,306 @@ def get_current_user(
             algorithms=[ALGORITHM],
         )
 
-        user_id = payload.get("sub")
+        user_id = int(payload.get("sub"))
 
-        if user_id is None:
-            raise credentials_exception
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="JWT token has expired. Please log in again.",
+        )
 
-        user_id = int(user_id)
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid JWT token.",
+        )
 
-    except (jwt.InvalidTokenError, ValueError, TypeError):
-        raise credentials_exception
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid user ID in JWT token.",
+        )
 
-    with Session(engine) as session:
-        user = session.get(User, user_id)
+    user = db.get(User, user_id)
 
-        if user is None:
-            raise credentials_exception
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User associated with token was not found.",
+        )
 
-        return {
+    return {
+        "id": user.id,
+        "full_name": user.full_name,
+        "email": user.email,
+        "role": user.role,
+    }
+
+
+# --------------------------------------------------
+# 8. ADMIN ROLE AUTHORIZATION
+# --------------------------------------------------
+
+def get_current_admin(
+    current_user: dict = Depends(get_current_user),
+):
+
+    if str(current_user.get("role", "")).lower() != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required.",
+        )
+
+    return current_user
+
+
+# --------------------------------------------------
+# 9. NORMAL USER REGISTRATION
+# --------------------------------------------------
+
+@router.post("/register")
+def register(
+    data: RegisterRequest,
+    db: Session = Depends(get_db),
+):
+
+    email = str(data.email).lower().strip()
+
+    existing_user = db.scalar(
+        select(User).where(User.email == email)
+    )
+
+    if existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email is already registered.",
+        )
+
+    user = User(
+        full_name=data.full_name.strip(),
+        email=email,
+        hashed_password=hash_password(data.password),
+        role="user",
+    )
+
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    return {
+        "message": "Registration successful.",
+        "user": {
             "id": user.id,
             "full_name": user.full_name,
             "email": user.email,
             "role": user.role,
-        }
+        },
+    }
 
 
 # --------------------------------------------------
-# User Registration
-# --------------------------------------------------
-
-@router.post("/register")
-def register_user(request: RegisterRequest):
-
-    full_name = request.full_name.strip()
-    email = request.email.strip().lower()
-    password = request.password
-
-    if len(full_name) < 2:
-        raise HTTPException(
-            status_code=400,
-            detail="Please enter a valid full name.",
-        )
-
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-        raise HTTPException(
-            status_code=400,
-            detail="Please enter a valid email address.",
-        )
-
-    if len(password) < 8:
-        raise HTTPException(
-            status_code=400,
-            detail="Password must contain at least 8 characters.",
-        )
-
-    with Session(engine) as session:
-
-        existing_user = session.scalar(
-            select(User).where(User.email == email)
-        )
-
-        if existing_user:
-            raise HTTPException(
-                status_code=409,
-                detail="An account with this email already exists.",
-            )
-
-        user = User(
-            full_name=full_name,
-            email=email,
-            hashed_password=password_hash.hash(password),
-            role="user",
-        )
-
-        session.add(user)
-
-        try:
-            session.commit()
-            session.refresh(user)
-
-            token = create_access_token(user.id)
-
-            return {
-                "message": "Registration successful.",
-                "access_token": token,
-                "token_type": "bearer",
-                "user": {
-                    "id": user.id,
-                    "full_name": user.full_name,
-                    "email": user.email,
-                    "role": user.role,
-                },
-            }
-
-        except IntegrityError:
-            session.rollback()
-
-            raise HTTPException(
-                status_code=409,
-                detail="An account with this email already exists.",
-            )
-
-
-# --------------------------------------------------
-# User Login
+# 10. NORMAL USER LOGIN
 # --------------------------------------------------
 
 @router.post("/login")
-def login_user(request: LoginRequest):
+def login(
+    data: LoginRequest,
+    db: Session = Depends(get_db),
+):
 
-    email = request.email.strip().lower()
+    email = str(data.email).lower().strip()
 
-    with Session(engine) as session:
+    user = db.scalar(
+        select(User).where(User.email == email)
+    )
 
-        user = session.scalar(
-            select(User).where(User.email == email)
+    if not user or not verify_password(
+        data.password,
+        user.hashed_password,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
         )
 
-        if (
-            user is None
-            or not password_hash.verify(
-                request.password,
-                user.hashed_password,
-            )
-        ):
-            raise HTTPException(
-                status_code=401,
-                detail="Incorrect email or password.",
-            )
+    if str(user.role).lower() != "user":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please use the admin login page.",
+        )
 
-        token = create_access_token(user.id)
+    token = create_access_token(user.id)
 
-        return {
-            "message": "Login successful.",
-            "access_token": token,
-            "token_type": "bearer",
-            "user": {
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+            "full_name": user.full_name,
+            "email": user.email,
+            "role": user.role,
+        },
+    }
+
+
+# --------------------------------------------------
+# 11. ADMIN LOGIN
+# --------------------------------------------------
+
+@router.post("/admin-login")
+def admin_login(
+    data: LoginRequest,
+    db: Session = Depends(get_db),
+):
+
+    email = str(data.email).lower().strip()
+
+    user = db.scalar(
+        select(User).where(User.email == email)
+    )
+
+    if not user or not verify_password(
+        data.password,
+        user.hashed_password,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid admin email or password.",
+        )
+
+    if str(user.role).lower() != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account does not have admin access.",
+        )
+
+    token = create_access_token(user.id)
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+            "full_name": user.full_name,
+            "email": user.email,
+            "role": user.role,
+        },
+    }
+
+
+# --------------------------------------------------
+# 12. CURRENT LOGGED-IN USER
+# --------------------------------------------------
+
+@router.get("/me")
+def get_me(
+    current_user: dict = Depends(get_current_user),
+):
+    return current_user
+
+
+# --------------------------------------------------
+# 13. ADMIN DASHBOARD DATA
+# --------------------------------------------------
+
+@router.get("/admin/dashboard")
+def admin_dashboard(
+    current_admin: dict = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+
+    # ----------------------------------------------
+    # Dashboard statistics
+    # ----------------------------------------------
+
+    total_users = db.scalar(
+        select(func.count()).select_from(User)
+    ) or 0
+
+    total_inspections = db.scalar(
+        select(func.count()).select_from(Inspection)
+    ) or 0
+
+    total_safety_events = db.scalar(
+        select(func.count()).select_from(SafetyEvent)
+    ) or 0
+
+    total_compliance_checks = db.scalar(
+        select(func.count()).select_from(PolicyChecklist)
+    ) or 0
+
+    total_insurance_assessments = db.scalar(
+        select(func.count()).select_from(InsuranceAssessment)
+    ) or 0
+
+    # ----------------------------------------------
+    # Recent registered users
+    # ----------------------------------------------
+
+    recent_users = db.scalars(
+        select(User)
+        .order_by(User.created_at.desc())
+        .limit(5)
+    ).all()
+
+    # ----------------------------------------------
+    # Recent inspections with zone names
+    # ----------------------------------------------
+
+    recent_inspection_rows = db.execute(
+        select(Inspection, Zone.name)
+        .outerjoin(
+            Zone,
+            Inspection.zone_id == Zone.id,
+        )
+        .order_by(Inspection.created_at.desc())
+        .limit(5)
+    ).all()
+
+    # ----------------------------------------------
+    # Dashboard response
+    # ----------------------------------------------
+
+    return {
+        "admin": {
+            "id": current_admin["id"],
+            "full_name": current_admin["full_name"],
+            "email": current_admin["email"],
+            "role": current_admin["role"],
+        },
+
+        "statistics": {
+            "total_users": total_users,
+            "total_inspections": total_inspections,
+            "total_safety_events": total_safety_events,
+            "total_compliance_checks": total_compliance_checks,
+            "total_insurance_assessments": total_insurance_assessments,
+        },
+
+        "recent_users": [
+            {
                 "id": user.id,
                 "full_name": user.full_name,
                 "email": user.email,
                 "role": user.role,
-            },
-        }
+                "created_at": (
+                    user.created_at.isoformat()
+                    if user.created_at else None
+                ),
+            }
+            for user in recent_users
+        ],
 
-
-# --------------------------------------------------
-# Get Logged-in User
-# --------------------------------------------------
-
-@router.get("/me")
-def get_logged_in_user(
-    current_user: dict = Depends(get_current_user),
-):
-    return current_user
+        "recent_inspections": [
+            {
+                "id": inspection.id,
+                "zone_name": zone_name,
+                "detection_count": inspection.detection_count,
+                "created_at": (
+                    inspection.created_at.isoformat()
+                    if inspection.created_at else None
+                ),
+            }
+            for inspection, zone_name in recent_inspection_rows
+        ],
+    }

@@ -1,11 +1,23 @@
 const API_BASE_URL = "http://127.0.0.1:8000";
 
-async function apiRequest(endpoint, options = {}) {
+// --------------------------------------------------
+// 1. COMMON API REQUEST FUNCTION
+// --------------------------------------------------
+
+export async function apiFetch(endpoint, options = {}) {
+  const token = localStorage.getItem("access_token");
+
+  // Preserve existing headers.
+  const headers = new Headers(options.headers || {});
+
+  // Automatically attach JWT token.
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
   const response = await fetch(`${API_BASE_URL}${endpoint}`, {
     ...options,
-    headers: {
-      ...(options.headers || {}),
-    },
+    headers,
   });
 
   if (!response.ok) {
@@ -13,7 +25,10 @@ async function apiRequest(endpoint, options = {}) {
 
     try {
       const errorData = await response.json();
-      message = errorData.detail || message;
+      message =
+        typeof errorData.detail === "string"
+          ? errorData.detail
+          : JSON.stringify(errorData.detail || errorData);
     } catch {
       // Keep the default error message.
     }
@@ -21,28 +36,59 @@ async function apiRequest(endpoint, options = {}) {
     throw new Error(message);
   }
 
+  // Handle endpoints that return no response body.
+  if (response.status === 204) {
+    return null;
+  }
+
   return response.json();
 }
 
-export const getInspections = (limit = 10) =>
-  apiRequest(`/api/inspections?limit=${limit}`);
+// Maintain compatibility with existing apiRequest imports.
+export const apiRequest = apiFetch;
 
-export const getStatistics = () => apiRequest("/api/statistics");
+// --------------------------------------------------
+// 2. INSPECTIONS
+// --------------------------------------------------
+
+export const getInspections = (limit = 10) =>
+  apiFetch(`/api/inspections?limit=${limit}`);
+
+// --------------------------------------------------
+// 3. DASHBOARD STATISTICS
+// --------------------------------------------------
+
+export const getStatistics = () => apiFetch("/api/statistics");
+
+// --------------------------------------------------
+// 4. SAFETY ALERTS
+// --------------------------------------------------
 
 export const getSafetyAlerts = (limit = 50) =>
-  apiRequest(`/api/safety-alerts?limit=${limit}`);
+  apiFetch(`/api/safety-alerts?limit=${limit}`);
+
+// --------------------------------------------------
+// 5. UPDATE SAFETY ALERT STATUS
+// --------------------------------------------------
 
 export const updateSafetyAlertStatus = (eventId, status) =>
-  apiRequest(
+  apiFetch(
     `/api/safety-alerts/${eventId}/status?status=${encodeURIComponent(status)}`,
-    { method: "PATCH" }
+    {
+      method: "PATCH",
+    }
   );
+
+// --------------------------------------------------
+// 6. PPE DETECTION
+// --------------------------------------------------
 
 export const detectPPE = (file) => {
   const formData = new FormData();
+
   formData.append("file", file);
 
-  return apiRequest("/api/detection/ppe", {
+  return apiFetch("/api/detection/ppe", {
     method: "POST",
     body: formData,
   });
